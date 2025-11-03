@@ -58,6 +58,7 @@ import           Network.Socket        (HostName)
 
 import           Database.Redis hiding (Connection, connect, runRedis)
 import qualified Database.Redis as Redis
+import           Control.Monad.IO.Class (liftIO)
 
 -- | Interact with a Redis datastore.  See 'Database.Redis.runRedis' for details.
 runRedis :: SentinelConnection

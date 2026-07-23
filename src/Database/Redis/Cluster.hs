@@ -36,8 +36,9 @@ import Data.Map(fromListWith, assocs)
 import Data.Function(on)
 import Control.Exception(Exception, SomeException, throwIO, BlockedIndefinitelyOnMVar(..), catches, Handler(..), try, fromException)
 import Data.Pool(Pool, createPool, withResource, destroyAllResources)
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar(MVar, newMVar, readMVar, modifyMVar)
-import Control.Monad(zipWithM, replicateM)
+import Control.Monad(zipWithM, replicateM, unless)
 import Database.Redis.Cluster.HashSlot(HashSlot(..), keyToSlot, numHashSlots)
 import qualified Database.Redis.ConnectionContext as CC
 import qualified Data.HashMap.Strict as HM
@@ -48,7 +49,7 @@ import qualified Scanner
 import System.Environment (lookupEnv)
 import System.IO.Unsafe(unsafeInterleaveIO)
 import Text.Read (readMaybe)
-import Control.Monad.Extra (loopM, fromMaybeM)
+import Control.Monad.Extra (loopM, fromMaybeM, whenJust)
 import Database.Redis.Protocol(Reply(Error), renderRequest, reply)
 import qualified Database.Redis.Cluster.Command as CMD
 import System.Timeout (timeout)
@@ -118,15 +119,20 @@ type SlaveNode = Node
 -- until it changes).
 data Shard = Shard MasterNode [SlaveNode] deriving (Show, Eq, Ord)
 
--- A map from hashslot to shards
-newtype ShardMap = ShardMap (IntMap.IntMap Shard) deriving (Show)
+-- A map from hashslot to shards, tagged with the cluster's current epoch
+-- so that stale CLUSTER SLOTS responses (from gossip-lagged nodes) are never
+-- allowed to overwrite a newer ShardMap that another thread already wrote.
+data ShardMap = ShardMap
+    { shardMapSlots :: IntMap.IntMap Shard
+    , shardMapEpoch :: !Int   -- cluster_current_epoch at the time of the last CLUSTER SLOTS fetch
+    } deriving (Show)
 
 type NodeConnectionMap = HM.HashMap NodeID NodeConnection
 
 -- Object for storing connection Info which will be used when cluster is refreshed
 data ClusterConfig = ClusterConfig
-    { 
-        requestTimeout  :: Int -- in microseconds
+    { requestTimeout :: Int -- in microseconds
+    , tryAgainDelay  :: Maybe Int -- in microseconds
     } deriving Show
 
 newtype MissingNodeException = MissingNodeException [B.ByteString] deriving (Show, Typeable)
@@ -144,13 +150,15 @@ instance Exception NoNodeException
 data TimeoutException = TimeoutException String deriving (Show, Typeable)
 instance Exception TimeoutException
 
-createClusterConnectionPools :: (Host -> CC.PortID -> IO CC.ConnectionContext) -> Int -> Time.NominalDiffTime -> [CMD.CommandInfo] -> ShardMap -> Maybe Double -> IO Connection
-createClusterConnectionPools withAuth maxResources idleTime commandInfos shardMap requestTimeoutSeconds = do
+createClusterConnectionPools :: (Host -> CC.PortID -> IO CC.ConnectionContext) -> Int -> Time.NominalDiffTime -> [CMD.CommandInfo] -> ShardMap -> Maybe Double -> Maybe Double -> IO Connection
+createClusterConnectionPools withAuth maxResources idleTime commandInfos shardMap requestTimeoutSeconds tryAgainDelaySeconds = do
         nodeConns <- nodeConnections
         shardNodeVar <- newMVar (shardMap, nodeConns)
         nodeRequestTimeout <- round . (\x -> (x :: Time.NominalDiffTime) * 1000000) . realToFrac . fromMaybe (5 :: Double) . (requestTimeoutSeconds <|> ). (>>= readMaybe) <$> lookupEnv "REDIS_REQUEST_NODE_TIMEOUT"
+        let tryAgainDelayTime = round . (\x -> (x :: Time.NominalDiffTime) * 1000000) . realToFrac <$> tryAgainDelaySeconds
         let clusterConfig = ClusterConfig {
                     requestTimeout = nodeRequestTimeout
+                ,   tryAgainDelay = tryAgainDelayTime
                 }
         return $ Connection shardNodeVar (CMD.newInfoMap commandInfos) clusterConfig where
     nodeConnections :: IO (HM.HashMap NodeID NodeConnection)
@@ -160,7 +168,7 @@ createClusterConnectionPools withAuth maxResources idleTime commandInfos shardMa
 
 createNodePool :: (Host -> CC.PortID -> IO CC.ConnectionContext) -> Int -> Time.NominalDiffTime -> Node -> IO (NodeID, NodeConnection)
 createNodePool withAuth maxResources idleTime (Node nodeid _ host port) = do
-    connectionPool <- createPool (do 
+    connectionPool <- createPool (do
                                     connectionContext <- withAuth host (CC.PortNumber $ toEnum port)
                                     ref <- IOR.newIORef Nothing
                                     return (connectionContext,ref)) (CC.disconnect . fst) 1 idleTime maxResources
@@ -246,7 +254,7 @@ rawResponse (CompletedRequest _ _ r) = r
 -- acceptable in most cases as these errors should only occur in the case of
 -- cluster reconfiguration events, which should be rare.
 evaluatePipeline :: (Maybe NodeConnection -> IO (ShardMap, NodeConnectionMap)) -> Connection -> [[B.ByteString]] -> IO [Reply]
-evaluatePipeline refreshShardmapAction conn@(Connection shardNodeVar infoMap (ClusterConfig reqTimeout)) requests = do
+evaluatePipeline refreshShardmapAction conn@(Connection shardNodeVar infoMap (ClusterConfig reqTimeout tryAgainDelayTime)) requests = do
         (shardMap, nodesConn) <- hasLocked $ readMVar shardNodeVar
         erequestsByNode <- try $ getRequestsByNode shardMap nodesConn
         requestsByNode <- case erequestsByNode of
@@ -271,21 +279,11 @@ evaluatePipeline refreshShardmapAction conn@(Connection shardNodeVar infoMap (Cl
                                 Right v -> return v
                                 Left (err :: SomeException) ->
                                     case fromException err of
-                                        Just (er :: TimeoutException) -> hasLocked $ refreshShardmapAction Nothing >> throwIO er
+                                        Just (er :: TimeoutException) -> hasLocked (refreshShardmapAction Nothing) >> throwIO er
                                         _ -> getRandomConnection nc conn >>= (`executeRequests` r)
                 refreshedShardMapAndNodeConnsIORef <- IOR.newIORef Nothing
-                mapM (\completedRequest@(CompletedRequest index request response) -> 
-                    case response of
-                        (Error errString) | (B.isPrefixOf "MOVED" errString || B.isPrefixOf "TRYAGAIN" errString) -> CompletedRequest index request <$> refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef (hasLocked $ refreshShardmapAction (Just nc)) request
-                        (askingRedirection -> Just (host, port)) -> do 
-                                refreshedShardMapAndNodeConns <- fromMaybeM (hasLocked $ refreshShardmapAction (Just nc)) $ IOR.readIORef refreshedShardMapAndNodeConnsIORef
-                                maybeAskNode <- nodeConnWithHostAndPort refreshedShardMapAndNodeConns host port
-                                case maybeAskNode of
-                                    Just askNode -> CompletedRequest index request <$> (head <$> tail <$> requestNode reqTimeout askNode (["ASKING"] : [request]))
-                                    Nothing -> do
-                                        CompletedRequest index request <$> refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef (hasLocked $ refreshShardmapAction (Just nc)) request
-                        _ -> return completedRequest
-                    ) responses
+                tryAgainDelayIORef <- IOR.newIORef False
+                mapM (responseHandler refreshedShardMapAndNodeConnsIORef tryAgainDelayIORef nc 1) responses
             ) (zip eresps requestsByNode)
         return $ map rawResponse $ sortBy (on compare responseIndex) resps
   where
@@ -301,12 +299,38 @@ evaluatePipeline refreshShardmapAction conn@(Connection shardNodeVar infoMap (Cl
     executeRequests nodeConn nodeRequests = do
         replies <- requestNode reqTimeout nodeConn $ map rawRequest nodeRequests
         return $ zipWith (curry (\(PendingRequest i r, rep) -> CompletedRequest i r rep)) nodeRequests replies
-    refreshShardMapAndRetryRequest :: IOR.IORef (Maybe (ShardMap, NodeConnectionMap)) -> IO (ShardMap, NodeConnectionMap) -> [B.ByteString] -> IO Reply
-    refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef refreshShardmap request =  do 
-        (newShardMap, newNodeConn) <- fromMaybeM (hasLocked refreshShardmap >>= (\new -> IOR.writeIORef refreshedShardMapAndNodeConnsIORef (Just new) >> return new )) $ 
-                                        IOR.readIORef refreshedShardMapAndNodeConnsIORef
+    refreshShardMapIORef :: IOR.IORef (Maybe (ShardMap, NodeConnectionMap)) -> NodeConnection -> IO (ShardMap, NodeConnectionMap)
+    refreshShardMapIORef refreshedShardMapAndNodeConnsIORef nodeConnection =
+        fromMaybeM
+            (hasLocked (refreshShardmapAction (Just nodeConnection)) >>= (\new -> IOR.writeIORef refreshedShardMapAndNodeConnsIORef (Just new) >> return new))
+            (IOR.readIORef refreshedShardMapAndNodeConnsIORef)
+    refreshShardMapAndRetryRequest :: IOR.IORef (Maybe (ShardMap, NodeConnectionMap)) -> NodeConnection -> [B.ByteString] -> IO Reply
+    refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef nodeConnection request =  do 
+        (newShardMap, newNodeConn) <- refreshShardMapIORef refreshedShardMapAndNodeConnsIORef nodeConnection
         nodeConns <- nodeConnectionForCommand newShardMap newNodeConn infoMap request
         head <$> requestNode reqTimeout (head nodeConns) [request]
+    responseHandler :: IOR.IORef (Maybe (ShardMap, NodeConnectionMap)) -> IOR.IORef Bool -> NodeConnection -> Int -> CompletedRequest -> IO CompletedRequest
+    responseHandler refreshedShardMapAndNodeConnsIORef tryAgainDelayIORef nc retryCount completedRequest@(CompletedRequest index request response) =
+        case response of
+            (Error errString) | (B.isPrefixOf "MOVED" errString) -> CompletedRequest index request <$> refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef nc request
+            (Error errString) | (B.isPrefixOf "TRYAGAIN" errString) -> 
+                if retryCount > 0
+                    then do
+                        whenJust tryAgainDelayTime $ \_tryAgainDelay -> do
+                            tryAgainDelayed <- IOR.readIORef tryAgainDelayIORef
+                            unless tryAgainDelayed $ do
+                                threadDelay _tryAgainDelay
+                                IOR.writeIORef tryAgainDelayIORef True
+                        newReply <- head <$> requestNode reqTimeout nc [request]
+                        responseHandler refreshedShardMapAndNodeConnsIORef tryAgainDelayIORef nc (retryCount - 1) (CompletedRequest index request newReply)
+                    else return completedRequest
+            (askingRedirection -> Just (host, port)) -> do
+                refreshedShardMapAndNodeConns <- refreshShardMapIORef refreshedShardMapAndNodeConnsIORef nc
+                maybeAskNode <- nodeConnWithHostAndPort refreshedShardMapAndNodeConns host port
+                case maybeAskNode of
+                    Just askNode -> CompletedRequest index request <$> (head <$> tail <$> requestNode reqTimeout askNode (["ASKING"] : [request]))
+                    Nothing -> CompletedRequest index request <$> refreshShardMapAndRetryRequest refreshedShardMapAndNodeConnsIORef nc request
+            _ -> return completedRequest
 
 --fix multi exec
 -- Like `evaluateOnPipeline`, except we expect to be able to run all commands
@@ -314,7 +338,7 @@ evaluatePipeline refreshShardmapAction conn@(Connection shardNodeVar infoMap (Cl
 evaluateTransactionPipeline :: (Maybe NodeConnection -> IO (ShardMap, NodeConnectionMap)) -> Connection -> [[B.ByteString]] -> IO [Reply]
 evaluateTransactionPipeline refreshShardmapAction conn requests' = do
     let requests = reverse requests'
-    let (Connection shardNodeVar infoMap (ClusterConfig reqTimeout)) = conn
+    let (Connection shardNodeVar infoMap (ClusterConfig reqTimeout _)) = conn
     keys <- mconcat <$> mapM (requestKeys infoMap) requests
     -- In cluster mode Redis expects commands in transactions to all work on the
     -- same hashslot. We find that hashslot here.
@@ -325,8 +349,8 @@ evaluateTransactionPipeline refreshShardmapAction conn requests' = do
     -- the commands in a transaction are applied and some are not. Better to
     -- fail early.
     hashSlot <- hashSlotForKeys (CrossSlotException requests) keys
-    (ShardMap shardMap, nodeConns) <- hasLocked $ readMVar shardNodeVar
-    nodeConn <- nodeConnForHashSlot (ShardMap shardMap, nodeConns) ("evaluateTransactionPipeline" : head requests) hashSlot
+    (sm, nodeConns) <- hasLocked $ readMVar shardNodeVar
+    nodeConn <- nodeConnForHashSlot (sm, nodeConns) ("evaluateTransactionPipeline" : head requests) hashSlot
     -- catch the exception thrown, send the command to random node.
     -- This change is required to handle the cluster topology change.
     eresps <- try $ requestNode reqTimeout nodeConn requests
@@ -386,9 +410,9 @@ evaluateTransactionPipeline refreshShardmapAction conn requests' = do
         []          -> return $ Right resps) resps
 
 nodeConnForHashSlot :: (ShardMap, NodeConnectionMap) -> [B.ByteString] -> HashSlot -> IO NodeConnection
-nodeConnForHashSlot (ShardMap shardMap, nodeConnsMap) errInfo hashSlot = do
+nodeConnForHashSlot (sm, nodeConnsMap) errInfo hashSlot = do
     node <-
-        case IntMap.lookup (fromEnum hashSlot) shardMap of
+        case IntMap.lookup (fromEnum hashSlot) (shardMapSlots sm) of
             Nothing -> throwIO $ MissingNodeException ("HashSlot lookup failed in nodeConnForHashSlot" : errInfo)
             Just (Shard master _) -> return master
     case HM.lookup (nodeId node) nodeConnsMap of
@@ -434,7 +458,7 @@ nodeConnWithHostAndPort (shardMap, nodeConns) host port = do
         Just node -> return (HM.lookup (nodeId node) nodeConns)
 
 nodeConnectionForCommand :: ShardMap -> NodeConnectionMap -> CMD.InfoMap -> [B.ByteString] -> IO [NodeConnection]
-nodeConnectionForCommand (ShardMap shardMap) nodeConns infoMap request =
+nodeConnectionForCommand sm nodeConns infoMap request =
     case request of
         ("FLUSHALL" : _) -> allNodes
         ("FLUSHDB" : _) -> allNodes
@@ -443,29 +467,29 @@ nodeConnectionForCommand (ShardMap shardMap) nodeConns infoMap request =
         _ -> do
             keys <- requestKeys infoMap request
             hashSlot <- hashSlotForKeys (CrossSlotException [request]) keys
-            node <- case IntMap.lookup (fromEnum hashSlot) shardMap of
+            node <- case IntMap.lookup (fromEnum hashSlot) (shardMapSlots sm) of
                 Nothing -> throwIO $ MissingNodeException ("HashSlot lookup failed in nodeConnectionForCommand" : request)
                 Just (Shard master _) -> return master
             maybe (throwIO $ MissingNodeException ("NodeId lookup failed in nodeConnectionForCommand" : request)) (return . return) (HM.lookup (nodeId node) nodeConns)
     where
         allNodes = do
-            maybeNodes <- allMasterNodes (ShardMap shardMap) nodeConns
+            maybeNodes <- allMasterNodes sm nodeConns
             case maybeNodes of
                 Nothing -> throwIO $ MissingNodeException ("Master node lookup failed" : request)
                 Just allNodes' -> return allNodes'
 
 allMasterNodes :: ShardMap -> NodeConnectionMap -> IO (Maybe [NodeConnection])
-allMasterNodes (ShardMap shardMap) nodeConns = do
+allMasterNodes sm nodeConns = do
     return $ mapM (flip HM.lookup nodeConns) onlyMasterNodeIds
   where
-    onlyMasterNodeIds = nubOrd $ (\(Shard master _) -> nodeId master) <$> (IntMap.elems shardMap)
+    onlyMasterNodeIds = nubOrd $ (\(Shard master _) -> nodeId master) <$> (IntMap.elems (shardMapSlots sm))
 
 requestNode :: Int -> NodeConnection -> [[B.ByteString]] -> IO [Reply]
 requestNode requestNodeTimeout (NodeConnection pool _) requests = withResource pool $ \(ctx, lastRecvRef) -> do
     mayberesp <- timeout requestNodeTimeout $ requestNodeImpl ctx lastRecvRef
     case mayberesp of
-      Just a    -> return a
-      Nothing   -> putStrLn "timeout happened" *> throwIO (TimeoutException "Request Timeout")
+      Just a  -> return a
+      Nothing -> throwIO (TimeoutException "Request Timeout")
     where
     requestNodeImpl :: CC.ConnectionContext -> IOR.IORef (Maybe B.ByteString) -> IO [Reply]
     requestNodeImpl ctx lastRecvRef = do
@@ -490,7 +514,7 @@ requestNode requestNodeTimeout (NodeConnection pool _) requests = withResource p
 
 {-# INLINE nodes #-}
 nodes :: ShardMap -> [Node]
-nodes (ShardMap shardMap) = concatMap snd $ IntMap.toList $ fmap shardNodes shardMap where
+nodes sm = concatMap snd $ IntMap.toList $ fmap shardNodes (shardMapSlots sm) where
     shardNodes :: Shard -> [Node]
     shardNodes (Shard master slaves) = master:slaves
 
@@ -509,14 +533,14 @@ hasLocked action =
 
 
 requestMasterNodes :: Connection -> [B.ByteString] -> IO [Reply]
-requestMasterNodes conn@(Connection _ _ (ClusterConfig reqTimeout)) req = do
+requestMasterNodes conn@(Connection _ _ (ClusterConfig reqTimeout _)) req = do
     masterNodeConns <- masterNodes conn
     concat <$> mapM (flip (requestNode reqTimeout) [req]) masterNodeConns
 
 masterNodes :: Connection -> IO [NodeConnection]
 masterNodes (Connection shardNodeVar _ _) = do
-    (ShardMap shardMap, nodeConns) <- hasLocked $ readMVar shardNodeVar
-    let masterNodeIds = map (\(Shard m _) -> nodeId m) $ IntMap.elems shardMap
+    (sm, nodeConns) <- hasLocked $ readMVar shardNodeVar
+    let masterNodeIds = map (\(Shard m _) -> nodeId m) $ IntMap.elems (shardMapSlots sm)
     return $ mapMaybe (`HM.lookup` nodeConns) (nubOrd masterNodeIds)
 
 getRandomConnection :: NodeConnection -> Connection -> IO NodeConnection

@@ -35,6 +35,9 @@ import qualified Database.Redis.Cluster as Cluster
 import qualified Database.Redis.ConnectionContext as CC
 import qualified System.Timeout as T
 import Data.IORef(IORef, readIORef)
+import Database.Redis.ManualCommands(authWithUser)
+import Database.Redis.Types(Status)
+import Database.Redis.Core(RedisCtx)
 import Database.Redis.Commands
     ( ping
     , select
@@ -72,6 +75,10 @@ data ConnectInfo = ConnInfo
     { connectHost           :: NS.HostName
     , connectPort           :: CC.PortID
     , connectAuth           :: Maybe ConnectAuth
+    , connectUsername       :: Maybe B.ByteString
+    -- ^ ACL user to authenticate as. When set, each connection sends
+    --   @AUTH <username> <password>@ instead of @AUTH <password>@. Required
+    --   for ACL users other than @default@, such as AWS ElastiCache IAM users.
     , connectReadOnly       :: Bool
     -- ^ When the server is protected by a password, set 'connectAuth' to 'Just'
     --   the password. Each connection will then authenticate by the 'auth'
@@ -120,6 +127,7 @@ instance Exception ConnectError
 --  connectHost           = \"localhost\"
 --  connectPort           = PortNumber 6379 -- Redis default port
 --  connectAuth           = Nothing         -- No password
+--  connectUsername       = Nothing         -- AUTH as the default user
 --  connectDatabase       = 0               -- SELECT database 0
 --  connectMaxConnections = 50              -- Up to 50 connections
 --  connectMaxIdleTime    = 30              -- Keep open for 30 seconds
@@ -132,6 +140,7 @@ defaultConnectInfo = ConnInfo
     { connectHost           = "localhost"
     , connectPort           = CC.PortNumber 6379
     , connectAuth           = Nothing
+    , connectUsername       = Nothing
     , connectReadOnly       = False
     , connectDatabase       = 0
     , connectMaxConnections = 50
@@ -147,6 +156,7 @@ defaultClusterConnectInfo = ConnInfo
     { connectHost           = "localhost"
     , connectPort           = CC.PortNumber 30001
     , connectAuth           = Nothing
+    , connectUsername       = Nothing
     , connectReadOnly       = False
     , connectDatabase       = 0
     , connectMaxConnections = 50
@@ -173,7 +183,7 @@ createConnection ConnInfo{..} = do
         case connectAuth' of
             Nothing   -> return ()
             Just pass -> do
-              resp <- auth pass
+              resp <- authenticate connectUsername pass
               case resp of
                 Left r -> liftIO $ throwIO $ ConnectAuthError r
                 _      -> return ()
@@ -257,7 +267,7 @@ connectCluster bootstrapConnInfo@ConnInfo{connectMaxConnections,connectMaxIdleTi
             return $ ClusteredConnection bootstrapConnInfo clusterConnection
 
 connectWithAuth :: ConnectInfo -> Cluster.Host -> CC.PortID -> IO CC.ConnectionContext
-connectWithAuth ConnInfo{connectTLSParams,connectAuth,connectReadOnly,connectTimeout} host port = do
+connectWithAuth ConnInfo{connectTLSParams,connectAuth,connectUsername,connectReadOnly,connectTimeout} host port = do
     conn <- PP.connect host port $ clusterConnectTimeoutinUs <$> connectTimeout
     conn' <- case connectTLSParams of
                 Nothing -> return conn
@@ -269,7 +279,7 @@ connectWithAuth ConnInfo{connectTLSParams,connectAuth,connectReadOnly,connectTim
         case connectAuth' of
             Nothing   -> return ()
             Just pass -> do
-                resp <- auth pass
+                resp <- authenticate connectUsername pass
                 case resp of
                     Left r -> liftIO $ throwIO $ ConnectAuthError r
                     _      -> return ()
@@ -398,6 +408,12 @@ refreshShardMapWithConn pipelineConn _ = do
         Right slots -> case clusterSlotsResponseEntries slots of
             [] -> throwIO $ ClusterConnectError $ SingleLine "empty slotsResponse"
             _ -> shardMapFromClusterSlotsResponse epoch slots
+
+-- | AUTH with a username when one is configured (Redis 6+ ACL form),
+-- otherwise the single-argument form that authenticates the default user.
+authenticate :: RedisCtx m f => Maybe B.ByteString -> B.ByteString -> m (f Status)
+authenticate Nothing pass = auth pass
+authenticate (Just user) pass = authWithUser user pass
 
 -- This function gets the byteString from the connectAuth
 getConnectionAuthByteString :: Maybe ConnectAuth -> IO (Maybe B.ByteString)

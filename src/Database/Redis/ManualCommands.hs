@@ -1502,6 +1502,16 @@ auth
     -> m (f Status)
 auth password = sendRequest ["AUTH", password]
 
+-- |Authenticate as a named ACL user (<https://redis.io/commands/auth>).
+--  Since Redis 6.0.0. Needed for any ACL user other than @default@, such as
+--  an AWS ElastiCache IAM user.
+authWithUser
+    :: RedisCtx m f
+    => ByteString -- ^ username
+    -> ByteString -- ^ password
+    -> m (f Status)
+authWithUser username password = sendRequest ["AUTH", username, password]
+
 -- the select command. used in 'connect'.
 select
     :: RedisCtx m f
